@@ -147,6 +147,12 @@ def evaluate_validation(
     }
 
 
+def _append_jsonl(path: Path, record: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
+
+
 def _sync_to_drive(src_dir: Path, drive_backup_dir: Optional[str | Path]) -> None:
     if not drive_backup_dir:
         return
@@ -175,6 +181,8 @@ def run_training(
 
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
+    metrics_local_path = out_root / "metrics.jsonl"
+    metrics_drive_path = (Path(drive_backup_dir) / "metrics.jsonl") if drive_backup_dir else None
 
     # 1. Initialize or load model
     start_step = 0
@@ -219,11 +227,15 @@ def run_training(
         )
 
     normalizer = train_ds.normalizer
+    use_workers = cfg.train.num_workers > 0 and not (synthetic or data_root is None)
+    num_workers = cfg.train.num_workers if use_workers else 0
     train_loader = DataLoader(
         train_ds,
         batch_size=cfg.train.micro_batch_size,
         shuffle=True,
-        num_workers=cfg.train.num_workers,
+        num_workers=num_workers,
+        pin_memory=(device.type == "cuda"),
+        persistent_workers=(num_workers > 0),
         collate_fn=collate_robodojo_batch,
         drop_last=len(train_ds) >= cfg.train.micro_batch_size,
     )
@@ -232,6 +244,7 @@ def run_training(
         batch_size=cfg.train.micro_batch_size,
         shuffle=False,
         num_workers=0,
+        pin_memory=(device.type == "cuda"),
         collate_fn=collate_robodojo_batch,
     )
 
@@ -319,18 +332,38 @@ def run_training(
                 last_metrics.get("loss_birrt", 0.0),
                 elapsed,
             )
+            train_rec = {
+                "type": "train",
+                "stage": cfg.train.stage,
+                "step": step,
+                "elapsed_s": elapsed,
+                **last_metrics,
+            }
+            _append_jsonl(metrics_local_path, train_rec)
+            if metrics_drive_path is not None:
+                _append_jsonl(metrics_drive_path, train_rec)
 
         if step % cfg.train.eval_every_steps == 0 or step == cfg.train.total_steps:
             val_metrics = evaluate_validation(model, val_loader, device=device, use_bf16=use_bf16)
             logger.info("Validation @ step %d: %s", step, val_metrics)
+            val_rec = {
+                "type": "val",
+                "stage": cfg.train.stage,
+                "step": step,
+                "elapsed_s": time.time() - t_start,
+                **val_metrics,
+            }
+            _append_jsonl(metrics_local_path, val_rec)
+            if metrics_drive_path is not None:
+                _append_jsonl(metrics_drive_path, val_rec)
 
         if step % cfg.train.save_every_steps == 0 or step == cfg.train.total_steps:
             ckpt_dir = out_root / f"step_{step:06d}"
             model.save_bundle(
                 ckpt_dir,
                 stats_dict=normalizer.to_dict(),
-                optimizer=optimizer,
-                scheduler=scheduler,
+                optimizer=None,
+                scheduler=None,
                 step=step,
                 extra_meta={"train_metrics": last_metrics, "val_metrics": val_metrics},
             )
@@ -354,6 +387,11 @@ def run_training(
     }
     with (out_root / "train_summary.json").open("w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
+    if drive_backup_dir:
+        drv_sum = Path(drive_backup_dir) / "train_summary.json"
+        drv_sum.parent.mkdir(parents=True, exist_ok=True)
+        with drv_sum.open("w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2)
     return summary
 
 

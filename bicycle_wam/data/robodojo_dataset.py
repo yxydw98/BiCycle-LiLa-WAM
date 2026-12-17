@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -98,6 +99,44 @@ TASK_DEFAULT_INSTRUCTIONS = {
     "fill_pen_holder": "Pick up all pens on the desk and place them upright into the pen holder.",
     "put_bottles_into_dustbin": "Pick up the bottles and throw them into the dustbin, using handover when needed.",
 }
+
+ALL_KNOWN_TASKS = GEN_TASKS + MEMORY_TASKS + PRECISION_TASKS + LONG_HORIZON_TASKS + OPEN_TASKS
+
+TASK_KEYWORD_RULES: Dict[str, Tuple[Tuple[str, ...], ...]] = {
+    "insert_key": (("key", "insert"), ("key", "lock"), ("keyhole",)),
+    "plug_in_charger": (("charger",), ("plug", "socket"), ("plug", "outlet"), ("plug", "strip")),
+    "cover_blocks": (("cover", "block"), ("lid", "block")),
+    "swap_blocks": (("swap", "block"), ("exchange", "block"), ("switch", "block")),
+    "stack_bowls": (("stack", "bowl"), ("bowl", "stack"), ("bowls",)),
+    "hang_mugs": (("hang", "mug"), ("mug", "rack"), ("mug", "hook")),
+    "fill_pen_holder": (("pen", "holder"), ("pens", "holder"), ("penholder",)),
+    "put_bottles_into_dustbin": (
+        ("bottle", "dustbin"),
+        ("bottle", "trash"),
+        ("bottle", "bin"),
+        ("bottles", "dustbin"),
+    ),
+}
+
+
+def match_task_name(raw_str: str) -> Optional[str]:
+    """Resolve raw task identifier or natural-language instruction to canonical RoboDojo task name."""
+    if not raw_str:
+        return None
+    low = raw_str.strip().lower()
+    sp = low.replace("_", " ")
+    for known in sorted(ALL_KNOWN_TASKS, key=len, reverse=True):
+        k_lo = known.lower()
+        k_sp = k_lo.replace("_", " ")
+        if re.search(r"(?<![a-z0-9_])" + re.escape(k_lo) + r"(?![a-z0-9_])", low):
+            return known
+        if re.search(r"\b" + re.escape(k_sp) + r"\b", sp):
+            return known
+    for task_name, rule_groups in TASK_KEYWORD_RULES.items():
+        for keywords in rule_groups:
+            if all(kw in sp for kw in keywords):
+                return task_name
+    return None
 
 
 def decode_hdf5_image_bytes(raw_bytes: bytes) -> np.ndarray:
@@ -421,8 +460,6 @@ class RoboDojoDataset(Dataset):
     def _index_lerobot_files(self, files: List[Path], split: str, val_ratio: float, seed: int) -> None:
         import pyarrow.parquet as pq
 
-        all_known_tasks = GEN_TASKS + MEMORY_TASKS + PRECISION_TASKS + LONG_HORIZON_TASKS + OPEN_TASKS
-
         def _find_lerobot_root(pq_path: Path) -> Path:
             for parent in pq_path.parents:
                 if (parent / "meta").is_dir():
@@ -431,6 +468,7 @@ class RoboDojoDataset(Dataset):
             return root_dir.parent if root_dir.name == "data" else root_dir
 
         meta_cache: Dict[Path, Tuple[Dict[int, str], Dict[int, Dict[str, Any]]]] = {}
+        mp4_index_cache: Dict[Path, Dict[str, List[Path]]] = {}
 
         def _get_meta(lr_root: Path) -> Tuple[Dict[int, str], Dict[int, Dict[str, Any]]]:
             if lr_root in meta_cache:
@@ -456,13 +494,18 @@ class RoboDojoDataset(Dataset):
             meta_cache[lr_root] = (tasks_map, eps_map)
             return tasks_map, eps_map
 
+        def _get_mp4_index(lr_root: Path) -> Dict[str, List[Path]]:
+            if lr_root in mp4_index_cache:
+                return mp4_index_cache[lr_root]
+            idx_map: Dict[str, List[Path]] = {}
+            for mp4 in lr_root.rglob("*.mp4"):
+                idx_map.setdefault(mp4.stem, []).append(mp4)
+            mp4_index_cache[lr_root] = idx_map
+            return idx_map
+
         def _infer_task_name(raw_str: str) -> str:
-            low = raw_str.lower()
-            sp = low.replace("_", " ")
-            for known in all_known_tasks:
-                if known.lower() in low or known.lower().replace("_", " ") in sp:
-                    return known
-            return raw_str.strip() or "unknown"
+            matched = match_task_name(raw_str)
+            return matched if matched is not None else (raw_str.strip() or "unknown")
 
         filtered: List[Tuple[str, str, Path, Path, Any]] = []
         for fpath in files:
@@ -482,7 +525,7 @@ class RoboDojoDataset(Dataset):
 
             raw_task_str = ""
             for part in reversed(fpath.parts):
-                if part in all_known_tasks:
+                if part in ALL_KNOWN_TASKS:
                     raw_task_str = part
                     break
             if not raw_task_str and "task" in df.columns:
@@ -534,14 +577,18 @@ class RoboDojoDataset(Dataset):
 
             ep_idx = len(self.episodes)
             ep_stem = fpath.stem
+            mp4_candidates = _get_mp4_index(lr_root).get(ep_stem, [])
             video_paths: Dict[str, Optional[Path]] = {}
             for cam in self.cfg.vision.camera_names:
-                matches: List[Path] = []
+                chosen_path: Optional[Path] = None
                 for alias in cam_aliases.get(cam, (cam,)):
-                    matches = list(lr_root.rglob(f"*{alias}*/{ep_stem}.mp4"))
-                    if matches:
+                    for cand in mp4_candidates:
+                        if alias in cand.as_posix():
+                            chosen_path = cand
+                            break
+                    if chosen_path is not None:
                         break
-                video_paths[cam] = matches[0] if matches else None
+                video_paths[cam] = chosen_path
 
             self.episodes.append(
                 {
@@ -560,34 +607,74 @@ class RoboDojoDataset(Dataset):
             for t in range(len(states_c)):
                 self.index_map.append((ep_idx, t))
 
-    def _load_video_frames(self, ep: Dict[str, Any], raw_indices: Sequence[int]) -> Dict[str, Dict[int, np.ndarray]]:
-        unique_sorted = sorted(set(int(i) for i in raw_indices))
+    def _load_video_frames(
+        self,
+        ep: Dict[str, Any],
+        indices_by_cam: Dict[str, Sequence[int]] | Sequence[int],
+    ) -> Dict[str, Dict[int, np.ndarray]]:
+        if not isinstance(indices_by_cam, dict):
+            indices_by_cam = {cam: indices_by_cam for cam in self.cfg.vision.camera_names}
+
         out: Dict[str, Dict[int, np.ndarray]] = {cam: {} for cam in self.cfg.vision.camera_names}
 
         if ep["format"] == "hdf5":
             with h5py.File(ep["path"], "r") as hf:
                 for cam in self.cfg.vision.camera_names:
+                    unique_sorted = sorted(set(int(i) for i in indices_by_cam.get(cam, ())))
                     ds = hf["vision"][cam]["colors"]
                     for idx in unique_sorted:
-                        out[cam][idx] = decode_hdf5_image_bytes(ds[idx])
+                        clamped_idx = min(max(0, idx), len(ds) - 1)
+                        out[cam][idx] = decode_hdf5_image_bytes(ds[clamped_idx])
             return out
 
         import av
 
         for cam in self.cfg.vision.camera_names:
+            unique_sorted = sorted(set(int(i) for i in indices_by_cam.get(cam, ())))
+            if not unique_sorted:
+                continue
             vpath = ep["video_paths"].get(cam)
             if vpath is None or not Path(vpath).exists():
                 h, w = self.cfg.vision.image_size
                 for idx in unique_sorted:
                     out[cam][idx] = np.zeros((h, w, 3), dtype=np.uint8)
                 continue
+
             target_set = set(unique_sorted)
+            min_idx = unique_sorted[0]
+            max_idx = unique_sorted[-1]
             with av.open(str(vpath)) as container:
-                for f_idx, frame in enumerate(container.decode(video=0)):
-                    if f_idx in target_set:
-                        out[cam][f_idx] = frame.to_ndarray(format="rgb24")
-                        if len(out[cam]) == len(target_set):
-                            break
+                stream = container.streams.video[0]
+                fps_val = float(stream.average_rate) if stream.average_rate else self.fps
+                used_seek = False
+                if min_idx > 30 and stream.time_base is not None and fps_val > 0:
+                    seek_frame = max(0, min_idx - 2)
+                    target_pts = int(round((seek_frame / fps_val) / float(stream.time_base)))
+                    try:
+                        container.seek(target_pts, stream=stream, backward=True, any_frame=False)
+                        used_seek = True
+                        for frame in container.decode(video=0):
+                            if frame.pts is None:
+                                continue
+                            f_idx = int(round(float(frame.pts * stream.time_base) * fps_val))
+                            if f_idx in target_set:
+                                out[cam][f_idx] = frame.to_ndarray(format="rgb24")
+                                if len(out[cam]) == len(target_set):
+                                    break
+                            if f_idx > max_idx + 2:
+                                break
+                    except Exception:
+                        out[cam].clear()
+                        used_seek = False
+
+                if not used_seek or len(out[cam]) < len(target_set):
+                    if used_seek:
+                        container.seek(0)
+                    for f_idx, frame in enumerate(container.decode(video=0)):
+                        if f_idx in target_set and f_idx not in out[cam]:
+                            out[cam][f_idx] = frame.to_ndarray(format="rgb24")
+                            if len(out[cam]) == len(target_set):
+                                break
         return out
 
     def __len__(self) -> int:
@@ -607,22 +694,38 @@ class RoboDojoDataset(Dataset):
             hist_cleaned = [0]
 
         active_idx = ep["active_idx"]
-        needed_cleaned = set(hist_cleaned) | {t, t_mid, t_far, t_ev}
-        raw_needed = [int(active_idx[i]) for i in needed_cleaned]
-        decoded = self._load_video_frames(ep, raw_needed)
+        core_cleaned = {t, t_mid, t_far, t_ev}
+        head_cleaned = set(hist_cleaned) | core_cleaned
+        indices_by_cam = {
+            cam: [int(active_idx[i]) for i in sorted(head_cleaned if cam == "cam_head" else core_cleaned)]
+            for cam in self.cfg.vision.camera_names
+        }
+        decoded = self._load_video_frames(ep, indices_by_cam)
 
         img_hw = tuple(self.cfg.vision.image_size)
         vlm_hw = tuple(self.cfg.vlm.vlm_image_size)
 
+        def _get_decoded_frame(cam: str, raw_i: int, fallback_hw: Tuple[int, int]) -> np.ndarray:
+            cam_map = decoded[cam]
+            if raw_i in cam_map:
+                return cam_map[raw_i]
+            if cam_map:
+                nearest = min(cam_map.keys(), key=lambda k: abs(k - raw_i))
+                return cam_map[nearest]
+            return np.zeros((fallback_hw[0], fallback_hw[1], 3), dtype=np.uint8)
+
         def _pack_views(cleaned_idx: int) -> Dict[str, torch.Tensor]:
             raw_i = int(active_idx[cleaned_idx])
             return {
-                cam: _img_to_tensor(decoded[cam][raw_i], img_hw)
+                cam: _img_to_tensor(_get_decoded_frame(cam, raw_i, img_hw), img_hw)
                 for cam in self.cfg.vision.camera_names
             }
 
         hist_frames = torch.stack(
-            [_img_to_tensor(decoded["cam_head"][int(active_idx[i])], vlm_hw) for i in hist_cleaned],
+            [
+                _img_to_tensor(_get_decoded_frame("cam_head", int(active_idx[i]), vlm_hw), vlm_hw)
+                for i in hist_cleaned
+            ],
             dim=0,
         )
         hist_ts = torch.tensor(

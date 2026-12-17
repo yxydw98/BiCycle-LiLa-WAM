@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$REPO_ROOT"
+
+DATA_DIR="${DATA_DIR:-/content/data/RoboDojo}"
+OUTPUT_DIR="${OUTPUT_DIR:-/content/outputs/stage1}"
+
+if [ -d "/content/drive/MyDrive" ]; then
+    DRIVE_CKPT_DIR="${DRIVE_CKPT_DIR:-/content/drive/MyDrive/BiCycle-LiLa-WAM/checkpoints/stage1}"
+    DRIVE_LOG_DIR="${DRIVE_LOG_DIR:-/content/drive/MyDrive/BiCycle-LiLa-WAM/logs}"
+else
+    DRIVE_CKPT_DIR="${DRIVE_CKPT_DIR:-$REPO_ROOT/outputs/stage1_drive}"
+    DRIVE_LOG_DIR="${DRIVE_LOG_DIR:-$REPO_ROOT/logs}"
+fi
+mkdir -p "$DATA_DIR" "$OUTPUT_DIR" "$DRIVE_CKPT_DIR" "$DRIVE_LOG_DIR"
+
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+    PYTHON_BIN="python"
+fi
+
+PARQUET_CHECK="$(find "$DATA_DIR/data/RoboDojo_lerobot_v21_video/data" -name '*.parquet' 2>/dev/null | head -n 1 || true)"
+if [ -z "$PARQUET_CHECK" ]; then
+    echo "=== Step A: Downloading RoboDojo subset8 to $DATA_DIR ===" | tee "$DRIVE_LOG_DIR/download_subset8.log"
+    "$PYTHON_BIN" -u scripts/download_robodojo_subset.py \
+        --subset subset8 \
+        --out-dir "$DATA_DIR" 2>&1 | tee -a "$DRIVE_LOG_DIR/download_subset8.log"
+else
+    echo "=== Step A: RoboDojo subset8 already cached under $DATA_DIR ==="
+fi
+
+RESUME_ARGS=()
+if [ -f "$DRIVE_CKPT_DIR/latest/model.pt" ]; then
+    echo "=== Step B: Resuming Stage 1 from $DRIVE_CKPT_DIR/latest ==="
+    RESUME_ARGS=(--resume "$DRIVE_CKPT_DIR/latest")
+else
+    echo "=== Step B: Starting Stage 1 fresh (A100 40GB preset) ==="
+fi
+
+"$PYTHON_BIN" -u -m bicycle_wam.training.train \
+    --config configs/stage1_subset8_a100_40gb.yaml \
+    --data-root "$DATA_DIR" \
+    --output-dir "$OUTPUT_DIR" \
+    --drive-backup-dir "$DRIVE_CKPT_DIR" \
+    "${RESUME_ARGS[@]}" 2>&1 | tee -a "$DRIVE_LOG_DIR/train_stage1.log"

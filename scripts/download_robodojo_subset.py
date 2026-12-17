@@ -18,6 +18,7 @@ from bicycle_wam.data.robodojo_dataset import (
     LONG_HORIZON_TASKS,
     MEMORY_TASKS,
     PRECISION_TASKS,
+    match_task_name,
 )
 
 
@@ -42,8 +43,9 @@ def select_lerobot_episode_indices(meta_dir: Path, target_tasks: Sequence[str]) 
                 if "task_index" in rec and "task" in rec:
                     tasks_map[int(rec["task_index"])] = str(rec["task"])
 
-    norm_targets = [t.lower() for t in target_tasks]
-    space_targets = [_normalize_task_token(t) for t in target_tasks]
+    target_set = set(target_tasks)
+    norm_targets = [(t, t.lower(), _normalize_task_token(t)) for t in target_tasks]
+    per_task_counts: Dict[str, int] = {t: 0 for t in target_tasks}
 
     selected: List[int] = []
     sample_entries: List[str] = []
@@ -68,15 +70,31 @@ def select_lerobot_episode_indices(meta_dir: Path, target_tasks: Sequence[str]) 
             if len(sample_entries) < 5:
                 sample_entries.append(f"ep={ep_idx}: {cand_strings}")
 
-            matched = False
+            matched_task: str | None = None
             for s in cand_strings:
+                canonical = match_task_name(s)
+                if canonical in target_set:
+                    matched_task = canonical
+                    break
                 s_lo = s.lower()
                 s_sp = _normalize_task_token(s)
-                if any(tok in s_lo for tok in norm_targets) or any(tok in s_sp for tok in space_targets):
-                    matched = True
+                for orig_t, tok_lo, tok_sp in norm_targets:
+                    if tok_lo in s_lo or tok_sp in s_sp:
+                        matched_task = orig_t
+                        break
+                if matched_task is not None:
                     break
-            if matched:
+            if matched_task is not None:
                 selected.append(ep_idx)
+                per_task_counts[matched_task] = per_task_counts.get(matched_task, 0) + 1
+
+    print(f"LeRobot subset selection breakdown: {per_task_counts}")
+    missing_tasks = [t for t, cnt in per_task_counts.items() if cnt == 0]
+    if missing_tasks:
+        print(
+            f"[WARN] Zero episodes matched for target tasks: {missing_tasks}. "
+            f"Sample entries: {sample_entries}"
+        )
 
     if not selected:
         raise ValueError(

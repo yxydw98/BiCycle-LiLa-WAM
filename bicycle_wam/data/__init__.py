@@ -12,6 +12,7 @@ from bicycle_wam.data.robodojo_dataset import (
     SyntheticRoboDojoDataset,
     collate_robodojo_batch,
     decode_hdf5_image_bytes,
+    match_task_name,
 )
 from bicycle_wam.data.stationary_cleaner import find_active_indices
 from bicycle_wam.data.stats_normalizer import ActionStateNormalizer
@@ -22,6 +23,7 @@ __all__ = [
     "SyntheticRoboDojoDataset",
     "collate_robodojo_batch",
     "decode_hdf5_image_bytes",
+    "match_task_name",
     "find_active_indices",
     "segment_episode_events",
     "DIAGNOSTIC_8_TASKS",

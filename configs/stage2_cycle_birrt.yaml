@@ -50,11 +50,11 @@ train:
   grad_accum_steps: 4
   lr_expert: 1.0e-4
   lr_vlm_lora: 2.0e-5
-  warmup_steps: 200
-  total_steps: 15000
+  warmup_steps: 150
+  total_steps: 3000
   bf16: true
-  grad_checkpointing: true
-  num_workers: 4
+  grad_checkpointing: false
+  num_workers: 6
   mode_probs: [0.45, 0.15, 0.20, 0.20]
   lambda_ff: 0.5
   lambda_goal: 0.3
@@ -63,5 +63,6 @@ train:
   lambda_birrt: 0.4
   lambda_bwd_proprio: 0.2
   precision_task_weight: 1.5
-  save_every_steps: 500
-  eval_every_steps: 500
+  log_every_steps: 25
+  save_every_steps: 250
+  eval_every_steps: 250

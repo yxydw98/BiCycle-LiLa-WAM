@@ -182,3 +182,36 @@ def test_lerobot_subset_selection_and_patterns(tmp_path: Path):
     assert "data/RoboDojo_lerobot_v21_video/data/*/episode_000000.parquet" in pats
     assert "data/RoboDojo_lerobot_v21_video/videos/*/*/episode_000012.mp4" in pats
 
+
+def test_natural_language_task_matching_and_subset_selection(tmp_path: Path):
+    from bicycle_wam.data import match_task_name
+    from scripts.download_robodojo_subset import select_lerobot_episode_indices
+
+    nl_cases = {
+        "Pick up the key and insert it into the keyhole.": "insert_key",
+        "Grasp the charger and plug it into the outlet.": "plug_in_charger",
+        "Cover each colored block with its lid.": "cover_blocks",
+        "Swap the positions of the two blocks on the desk.": "swap_blocks",
+        "Stack the bowls neatly one inside another.": "stack_bowls",
+        "Hang the mugs on the mug rack by their handles.": "hang_mugs",
+        "Pick up every pen and place it upright into the pen holder.": "fill_pen_holder",
+        "Place all plastic bottles into the dustbin.": "put_bottles_into_dustbin",
+    }
+    for instr, expected in nl_cases.items():
+        assert match_task_name(instr) == expected
+
+    meta_dir = tmp_path / "data" / "RoboDojo_lerobot_v21_video" / "meta"
+    meta_dir.mkdir(parents=True)
+    with (meta_dir / "tasks.jsonl").open("w", encoding="utf-8") as f:
+        for idx, instr in enumerate(nl_cases.keys()):
+            f.write(json.dumps({"task_index": idx, "task": instr}) + "\n")
+        f.write(json.dumps({"task_index": 99, "task": "Fold the shirt on the table."}) + "\n")
+
+    with (meta_dir / "episodes.jsonl").open("w", encoding="utf-8") as f:
+        for idx, instr in enumerate(nl_cases.keys()):
+            f.write(json.dumps({"episode_index": idx, "tasks": [instr], "length": 100}) + "\n")
+        f.write(json.dumps({"episode_index": 99, "tasks": ["Fold the shirt on the table."], "length": 100}) + "\n")
+
+    selected = select_lerobot_episode_indices(meta_dir, list(nl_cases.values()))
+    assert selected == list(range(len(nl_cases)))
+
