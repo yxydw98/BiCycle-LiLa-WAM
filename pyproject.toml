@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bicycle-lila-wam"
+version = "0.1.0"
+description = "BiCycle-LiLa-WAM: Hybrid VLM + Lightweight Latent Cycle World-Action Model with Bidirectional RRT Bridging for RoboDojo"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = [
+    "torch>=2.5.0",
+    "torchvision>=0.20.0",
+    "transformers>=4.51.0",
+    "peft>=0.14.0",
+    "accelerate>=1.2.0",
+    "huggingface_hub>=0.28.0",
+    "datasets>=3.0.0",
+    "pyarrow>=17.0.0",
+    "av>=13.0.0",
+    "einops>=0.8.0",
+    "pyyaml>=6.0",
+    "numpy>=1.26.0,<3.0.0",
+    "pillow>=10.0.0",
+    "h5py>=3.10.0",
+    "websockets>=12.0",
+    "msgpack>=1.0.8",
+    "msgpack-numpy>=0.4.8",
+    "tqdm>=4.66.0",
+]
+
+[project.optional-dependencies]
+quant = ["bitsandbytes>=0.45.0"]
+dev = ["pytest>=8.0.0", "nbformat>=5.10.0", "matplotlib>=3.8.0"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["bicycle_wam*", "xpolicylab_adapter*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

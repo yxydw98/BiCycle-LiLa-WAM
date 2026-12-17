@@ -1,0 +1,53 @@
+task_subset: full34
+vision:
+  backbone_type: dinov3_vitl16
+  model_id: facebook/dinov3-vitl16-pretrain-lvd1689m
+  fallback_model_id: facebook/dinov2-with-registers-large
+  allow_fallback: true
+  feature_layers: [17, 21]
+  image_size: [224, 320]
+  camera_names: [cam_head, cam_left_wrist, cam_right_wrist]
+  freeze: true
+vlm:
+  backbone_type: physbrain1.5_2b
+  model_id: DeepCybo/PhysBrain1.5-2B
+  use_lora: true
+  lora_r: 32
+  lora_alpha: 64
+  freeze_backbone: true
+  load_in_4bit: false
+  num_cond_tokens: 32
+  history_fps: 1.0
+  max_history_frames: 24
+  max_history_sec: 60.0
+  vlm_image_size: [224, 224]
+dit:
+  hidden_dim: 768
+  num_layers: 12
+  num_heads: 8
+  mlp_ratio: 4.0
+  gdn_layer_indices: [2, 5, 8, 11]
+  num_adapter_queries: 64
+  adapter_layers: 4
+  decoder_layers: 4
+  far_pool_tokens: 16
+  state_dim: 14
+  action_dim: 14
+  action_horizon: 32
+  execute_horizon: 16
+  action_history_len: 8
+  near_delta: 16
+  far_delta: 32
+birrt:
+  enabled: true
+  num_fwd_candidates: 4
+  num_bwd_candidates: 4
+  bwd_depth: 2
+  num_euler_steps: 10
+  adaptive_fdm_threshold: 0.18
+  stall_progress_threshold: 0.02
+  enable_think_refine: true
+  vlm_refresh_interval: 2
+train:
+  stage: 3
+  bf16: true

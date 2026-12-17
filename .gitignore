@@ -1,0 +1,37 @@
+# Python & virtualenvs
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# Data, weights & artifacts
+checkpoints/
+data/
+outputs/
+logs/
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.ckpt
+*.hdf5
+*.mp4
+*.parquet
+
+# Secrets & local env
+.env
+.env.*
+hf_token*
+*.pem
+
+# Notebooks & OS
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
