@@ -4,6 +4,11 @@
 
 It is built to **train on Google Colab** (L4 24GB / A100 40–80GB) and **run real-time adaptive inference on an RTX 4090 (24 GB)** against RoboDojo-Sim via XPolicyLab's WebSocket interface.
 
+## Open in Google Colab
+- **Notebook 01 (Setup, HF Auth & VRAM Probe)**: https://colab.research.google.com/github/yxydw98/BiCycle-LiLa-WAM/blob/main/notebooks/01_colab_setup_auth_vram_probe.ipynb
+- **Notebook 02 (3-Stage Training Pipeline)**: https://colab.research.google.com/github/yxydw98/BiCycle-LiLa-WAM/blob/main/notebooks/02_colab_train_pipeline.ipynb
+- **Notebook 03 (Offline Eval & RTX 4090 Export)**: https://colab.research.google.com/github/yxydw98/BiCycle-LiLa-WAM/blob/main/notebooks/03_colab_offline_eval_and_export.ipynb
+
 ## Core Architecture Highlights
 1. **Dual-Stream Visual Front-End**:
    - **Open & Memory Stream**: `DeepCybo/PhysBrain1.5-2B` (LoRA `r=32` in Stage 2/3) with `SimpleMemVLA`-style plaintext timestamped head-camera history (`<0.0s>, <1.0s>, ...`) and inference KV-prefix caching.
