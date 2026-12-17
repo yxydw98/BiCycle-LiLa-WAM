@@ -226,16 +226,33 @@ class MultiLevelGeometricEncoder(nn.Module):
         Returns:
             patch_tokens: [B, V * N_p, output_dim]
         """
-        view_tokens: List[torch.Tensor] = []
-        for cam_idx, cam_name in enumerate(self.camera_names):
+        cam_tensors: List[torch.Tensor] = []
+        bsz: Optional[int] = None
+        for cam_name in self.camera_names:
             if cam_name not in images_by_cam:
                 raise KeyError(f"Missing required camera '{cam_name}' in input dict.")
-            raw_feats, h_p, w_p = self._extract_single_view(images_by_cam[cam_name])
-            proj_feats = self.proj(raw_feats.to(self.proj[0].weight.dtype))
-            pos = _build_2d_sincos_pos_embed(
-                h_p, w_p, self.output_dim, proj_feats.device, proj_feats.dtype
-            )
+            img = images_by_cam[cam_name]
+            if bsz is None:
+                bsz = img.shape[0]
+            th, tw = self._target_hw(img.shape[-2], img.shape[-1])
+            if img.shape[-2] != th or img.shape[-1] != tw:
+                img = F.interpolate(img, size=(th, tw), mode="bilinear", align_corners=False)
+            cam_tensors.append(img)
+
+        assert bsz is not None
+        stacked = torch.cat(cam_tensors, dim=0)  # [V * B, 3, th, tw]
+        raw_feats, h_p, w_p = self._extract_single_view(stacked)
+        proj_feats = self.proj(raw_feats.to(self.proj[0].weight.dtype))
+        pos = _build_2d_sincos_pos_embed(
+            h_p, w_p, self.output_dim, proj_feats.device, proj_feats.dtype
+        )
+        proj_feats = proj_feats + pos
+
+        num_views = len(self.camera_names)
+        view_chunks = proj_feats.view(num_views, bsz, raw_feats.shape[1], self.output_dim)
+        view_tokens: List[torch.Tensor] = []
+        for cam_idx in range(num_views):
             cam_emb = self.camera_embed.weight[cam_idx].view(1, 1, -1).to(proj_feats.dtype)
-            view_tokens.append(proj_feats + pos + cam_emb)
+            view_tokens.append(view_chunks[cam_idx] + cam_emb)
 
         return torch.cat(view_tokens, dim=1)

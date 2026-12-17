@@ -54,6 +54,21 @@ class BiCycleLiLaWAM(nn.Module):
 
     def set_grad_checkpointing(self, enabled: bool) -> None:
         self.dit.grad_checkpointing = bool(enabled)
+        if not self.vlm_encoder.is_stub:
+            backbone = self.vlm_encoder.backbone
+            if enabled:
+                if hasattr(backbone, "gradient_checkpointing_enable"):
+                    try:
+                        backbone.gradient_checkpointing_enable(
+                            gradient_checkpointing_kwargs={"use_reentrant": False}
+                        )
+                    except TypeError:
+                        backbone.gradient_checkpointing_enable()
+                if hasattr(backbone, "enable_input_require_grads"):
+                    backbone.enable_input_require_grads()
+            else:
+                if hasattr(backbone, "gradient_checkpointing_disable"):
+                    backbone.gradient_checkpointing_disable()
 
     def drop_training_decoders(self) -> None:
         """Discard Q-Former latent decoder for lean RTX 4090 inference."""

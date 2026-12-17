@@ -240,9 +240,16 @@ class PhysBrainMemoryEncoder(nn.Module):
             )
             load_kwargs["device_map"] = "auto"
         else:
-            load_kwargs["torch_dtype"] = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+            load_kwargs["dtype"] = torch.bfloat16 if torch.cuda.is_available() else torch.float32
 
-        model = AutoVLM.from_pretrained(cfg.model_id, **load_kwargs)
+        try:
+            model = AutoVLM.from_pretrained(cfg.model_id, **load_kwargs)
+        except TypeError:
+            if "dtype" in load_kwargs:
+                load_kwargs["torch_dtype"] = load_kwargs.pop("dtype")
+                model = AutoVLM.from_pretrained(cfg.model_id, **load_kwargs)
+            else:
+                raise
 
         if cfg.freeze_backbone:
             for p in model.parameters():
@@ -351,19 +358,29 @@ class PhysBrainMemoryEncoder(nn.Module):
                     add_generation_prompt=True,
                     return_dict=True,
                     return_tensors="pt",
-                    padding=True,
+                    processor_kwargs={"padding": True},
                 )
             except TypeError:
-                texts = [
-                    self.processor.apply_chat_template(msg, tokenize=False, add_generation_prompt=True)
-                    for msg in messages_batch
-                ]
-                inputs = self.processor(
-                    text=texts,
-                    images=flat_images,
-                    return_tensors="pt",
-                    padding=True,
-                )
+                try:
+                    inputs = self.processor.apply_chat_template(
+                        messages_batch,
+                        tokenize=True,
+                        add_generation_prompt=True,
+                        return_dict=True,
+                        return_tensors="pt",
+                        padding=True,
+                    )
+                except TypeError:
+                    texts = [
+                        self.processor.apply_chat_template(msg, tokenize=False, add_generation_prompt=True)
+                        for msg in messages_batch
+                    ]
+                    inputs = self.processor(
+                        text=texts,
+                        images=flat_images,
+                        return_tensors="pt",
+                        padding=True,
+                    )
         if inputs is None:
             inputs = self.processor(
                 text=plain_prompts,

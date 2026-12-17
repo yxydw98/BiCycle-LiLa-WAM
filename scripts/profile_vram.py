@@ -47,8 +47,9 @@ def profile(
     use_bf16 = bool(cfg.train.bf16 and device.type == "cuda" and torch.cuda.is_bf16_supported())
     amp_ctx = torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16)
 
-    train_results: Dict[int, Dict[str, float]] = {}
+    train_results: Dict[int, Dict[str, Any]] = {}
     peak_gb_map: Dict[int, float] = {}
+    last_ok_batch: Optional[Dict[str, Any]] = None
 
     for bs in batch_sizes:
         ds = SyntheticRoboDojoDataset(cfg, num_episodes=4, episode_len=max(24, cfg.dit.far_delta + 8))
@@ -61,6 +62,16 @@ def profile(
         try:
             if device.type == "cuda":
                 torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats(device)
+
+            # Warmup step so bs=2 is not penalized by first-step CUDA compilation
+            optimizer.zero_grad(set_to_none=True)
+            with amp_ctx:
+                warmup_loss, _ = loss_fn.compute(model, batch, stage=stage)
+            warmup_loss.backward()
+            optimizer.step()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
                 torch.cuda.reset_peak_memory_stats(device)
 
             t0 = time.perf_counter()
@@ -80,6 +91,7 @@ def profile(
             )
             train_results[bs] = {"peak_vram_gb": peak_gb, "step_ms": elapsed_ms, "oom": False}
             peak_gb_map[bs] = peak_gb
+            last_ok_batch = batch
         except RuntimeError as exc:
             if "out of memory" in str(exc).lower():
                 if device.type == "cuda":
@@ -87,6 +99,61 @@ def profile(
                 train_results[bs] = {"peak_vram_gb": float("inf"), "step_ms": float("nan"), "oom": True}
             else:
                 raise
+
+    # Per-component timing breakdown on the largest non-OOM batch
+    timing_breakdown_ms: Dict[str, float] = {}
+    if last_ok_batch is not None:
+        model.train()
+        opt_bd = torch.optim.AdamW(model.parameter_groups(), lr=1e-4)
+        opt_bd.zero_grad(set_to_none=True)
+
+        def _sync() -> None:
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+
+        with amp_ctx:
+            _sync()
+            t_vis0 = time.perf_counter()
+            z_tmp, _ = model.encode_vision(last_ok_batch["curr_images"])
+            with torch.no_grad():
+                _ = model.adapter(model.vision_encoder(last_ok_batch["mid_images"])).detach()
+                _ = model.adapter(model.vision_encoder(last_ok_batch["far_images"])).detach()
+                _ = model.adapter(model.vision_encoder(last_ok_batch["event_images"])).detach()
+            _sync()
+            vision_ms = (time.perf_counter() - t_vis0) * 1000.0
+
+            t_vlm0 = time.perf_counter()
+            _ = model.encode_vlm(
+                images_by_cam=last_ok_batch["curr_images"],
+                instructions=list(last_ok_batch["instruction"]),
+                z_curr=z_tmp,
+                history_frames=last_ok_batch.get("history_frames"),
+                history_timestamps=last_ok_batch.get("history_timestamps"),
+            )
+            _sync()
+            vlm_ms = (time.perf_counter() - t_vlm0) * 1000.0
+
+            del z_tmp
+            opt_bd.zero_grad(set_to_none=True)
+            _sync()
+            t_fwd0 = time.perf_counter()
+            bd_loss, _ = loss_fn.compute(model, last_ok_batch, stage=stage)
+            _sync()
+            total_fwd_ms = (time.perf_counter() - t_fwd0) * 1000.0
+
+        t_bwd0 = time.perf_counter()
+        bd_loss.backward()
+        _sync()
+        backward_ms = (time.perf_counter() - t_bwd0) * 1000.0
+        opt_bd.zero_grad(set_to_none=True)
+
+        timing_breakdown_ms = {
+            "batch_size": int(last_ok_batch["state"].shape[0]),
+            "vision_ms": vision_ms,
+            "vlm_ms": vlm_ms,
+            "dit_and_loss_ms": max(0.0, total_fwd_ms - vision_ms - vlm_ms),
+            "backward_ms": backward_ms,
+        }
 
     # Inference latency profile (Fast vs Bi-RRT Bridge)
     model.eval()
@@ -110,9 +177,13 @@ def profile(
         "gpu_name": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
         "vision_backbone": model.vision_encoder.backbone_id_loaded,
         "vlm_is_stub": model.vlm_encoder.is_stub,
+        "vlm_lora_trainable": any(
+            p.requires_grad for p in model.vlm_encoder.vlm_lora_parameters()
+        ),
         "trainable_params_m": sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6,
         "total_params_m": sum(p.numel() for p in model.parameters()) / 1e6,
         "train_profiles": train_results,
+        "timing_breakdown_ms": timing_breakdown_ms,
         "inference_fast_ms": tel_fast["latency_ms"],
         "inference_birrt_ms": tel_birrt["latency_ms"],
         "recommendation": _recommend_gpu(peak_gb_map),
