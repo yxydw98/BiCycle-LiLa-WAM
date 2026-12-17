@@ -40,6 +40,8 @@ else
     echo "=== Step B: Starting Stage 1 fresh (A100 40GB preset) ==="
 fi
 
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+
 "$PYTHON_BIN" -u -m bicycle_wam.training.train \
     --config configs/stage1_subset8_a100_40gb.yaml \
     --data-root "$DATA_DIR" \

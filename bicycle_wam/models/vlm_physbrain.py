@@ -308,6 +308,14 @@ class PhysBrainMemoryEncoder(nn.Module):
         arr = (small.clamp(0.0, 1.0) * 255).byte().cpu().numpy().tobytes()
         return hashlib.blake2b(arr, digest_size=8).hexdigest()
 
+    def _get_vlm_base_model(self) -> Optional[nn.Module]:
+        """Return underlying encoder-decoder/VLM trunk bypassing lm_head projection."""
+        root = self.backbone
+        if hasattr(root, "get_base_model"):
+            root = root.get_base_model()
+        inner = getattr(root, "model", None)
+        return inner if isinstance(inner, nn.Module) else None
+
     def _encode_hf_vlm(
         self,
         curr_head: torch.Tensor,
@@ -317,6 +325,7 @@ class PhysBrainMemoryEncoder(nn.Module):
         history_timestamps: Optional[torch.Tensor],
         instructions: Sequence[str],
         kv_cache: Optional[KVPrefixCache] = None,
+        history_lengths: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[KVPrefixCache]]:
         bsz = curr_head.shape[0]
         target_hw = tuple(self.cfg.vlm_image_size)
@@ -328,7 +337,13 @@ class PhysBrainMemoryEncoder(nn.Module):
             imgs: List[Image.Image] = []
             ts_list: List[float] = []
             if history_frames is not None and history_frames.shape[1] > 0:
-                for t_idx in range(history_frames.shape[1]):
+                max_h = history_frames.shape[1]
+                n_hist = (
+                    max(0, min(max_h, int(history_lengths[b].item())))
+                    if history_lengths is not None
+                    else max_h
+                )
+                for t_idx in range(n_hist):
                     imgs.append(self._tensor_to_pil(history_frames[b, t_idx], target_hw))
                     ts_val = (
                         float(history_timestamps[b, t_idx].item())
@@ -393,23 +408,50 @@ class PhysBrainMemoryEncoder(nn.Module):
 
         has_trainable = any(p.requires_grad for p in self.backbone.parameters())
         ctx = torch.enable_grad() if (self.training and has_trainable) else torch.no_grad()
+        inner_vlm = self._get_vlm_base_model()
         with ctx:
-            out = self.backbone(
-                **inputs,
-                output_hidden_states=True,
-                use_cache=kv_cache is not None,
-                return_dict=True,
-            )
-            hidden = out.hidden_states[-1]
+            if inner_vlm is not None:
+                out = inner_vlm(
+                    **inputs,
+                    use_cache=kv_cache is not None,
+                    return_dict=True,
+                )
+                hidden = (
+                    out.last_hidden_state
+                    if hasattr(out, "last_hidden_state")
+                    else out.hidden_states[-1]
+                )
+            else:
+                try:
+                    out = self.backbone(
+                        **inputs,
+                        output_hidden_states=True,
+                        logits_to_keep=1,
+                        use_cache=kv_cache is not None,
+                        return_dict=True,
+                    )
+                except TypeError:
+                    out = self.backbone(
+                        **inputs,
+                        output_hidden_states=True,
+                        use_cache=kv_cache is not None,
+                        return_dict=True,
+                    )
+                hidden = out.hidden_states[-1]
             if kv_cache is not None and bsz == 1:
                 kv_cache.past_key_values = getattr(out, "past_key_values", None)
                 if history_frames is not None:
+                    n_hist0 = (
+                        max(0, min(history_frames.shape[1], int(history_lengths[0].item())))
+                        if history_lengths is not None
+                        else history_frames.shape[1]
+                    )
                     kv_cache.cached_frame_hashes = [
-                        self._hash_frame(history_frames[0, i]) for i in range(history_frames.shape[1])
+                        self._hash_frame(history_frames[0, i]) for i in range(n_hist0)
                     ]
                     if history_timestamps is not None:
                         kv_cache.cached_timestamps = [
-                            float(x) for x in history_timestamps[0].tolist()
+                            float(x) for x in history_timestamps[0, :n_hist0].tolist()
                         ]
         return hidden.to(curr_head.device), kv_cache
 
@@ -422,6 +464,7 @@ class PhysBrainMemoryEncoder(nn.Module):
         history_timestamps: Optional[torch.Tensor] = None,
         kv_cache: Optional[KVPrefixCache] = None,
         vlm_refresh_interval: int = 1,
+        history_lengths: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[KVPrefixCache]]:
         """Encode observation + timestamped head history + text into VLM cond, goal latent, & progress.
 
@@ -467,6 +510,7 @@ class PhysBrainMemoryEncoder(nn.Module):
                 history_timestamps=history_timestamps,
                 instructions=instructions,
                 kv_cache=kv_cache,
+                history_lengths=history_lengths,
             )
 
         target_dtype = self.cond_pooler.in_proj.weight.dtype

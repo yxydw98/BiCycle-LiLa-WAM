@@ -185,6 +185,23 @@ def _img_to_tensor(arr: np.ndarray, target_hw: Tuple[int, int]) -> torch.Tensor:
     return t
 
 
+def _sample_history_indices(t: int, stride: int, max_frames: int) -> List[int]:
+    """Sample sparse history keyframes anchored at t=0 and latest keyframe within max_frames."""
+    max_f = max(1, int(max_frames))
+    raw = list(range(0, max(0, int(t)) + 1, max(1, int(stride))))
+    if not raw:
+        return [0]
+    if len(raw) <= max_f:
+        return raw
+    sel = np.linspace(0, len(raw) - 1, max_f).round().astype(int)
+    out: List[int] = []
+    for pos in sel:
+        val = raw[int(pos)]
+        if not out or out[-1] != val:
+            out.append(val)
+    return out
+
+
 class SyntheticRoboDojoDataset(Dataset):
     """Deterministic synthetic dual-arm ARX X5 trajectories for CPU/GPU tests & profiling."""
 
@@ -290,11 +307,9 @@ class SyntheticRoboDojoDataset(Dataset):
                 for cam in self.cfg.vision.camera_names
             }
 
-        # Sparse timestamped cam_head history at history_fps
+        # Sparse timestamped cam_head history at history_fps (anchored at t=0)
         stride = max(1, int(round(self.fps / max(0.1, self.cfg.vlm.history_fps))))
-        hist_indices = list(range(0, t + 1, stride))[-self.cfg.vlm.max_history_frames :]
-        if not hist_indices:
-            hist_indices = [0]
+        hist_indices = _sample_history_indices(t, stride, self.cfg.vlm.max_history_frames)
         hist_frames = torch.stack(
             [_img_to_tensor(ep["frames"]["cam_head"][i], vlm_hw) for i in hist_indices], dim=0
         )
@@ -689,9 +704,7 @@ class RoboDojoDataset(Dataset):
         t_ev = int(ep["event_end_idx"][t])
 
         stride = max(1, int(round(self.fps / max(0.1, self.cfg.vlm.history_fps))))
-        hist_cleaned = list(range(0, t + 1, stride))[-self.cfg.vlm.max_history_frames :]
-        if not hist_cleaned:
-            hist_cleaned = [0]
+        hist_cleaned = _sample_history_indices(t, stride, self.cfg.vlm.max_history_frames)
 
         active_idx = ep["active_idx"]
         core_cleaned = {t, t_mid, t_far, t_ev}
@@ -774,8 +787,10 @@ def collate_robodojo_batch(samples: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     hist_frames = torch.zeros(bsz, max_hist, c, h_v, w_v, dtype=torch.float32)
     hist_ts = torch.zeros(bsz, max_hist, dtype=torch.float32)
+    hist_lens: List[int] = []
     for b, s in enumerate(samples):
         n = s["history_frames"].shape[0]
+        hist_lens.append(n)
         hist_frames[b, :n] = s["history_frames"]
         hist_ts[b, :n] = s["history_timestamps"]
 
@@ -789,6 +804,7 @@ def collate_robodojo_batch(samples: List[Dict[str, Any]]) -> Dict[str, Any]:
         "event_images": _stack_cam_group("event_images"),
         "history_frames": hist_frames,
         "history_timestamps": hist_ts,
+        "history_lengths": torch.tensor(hist_lens, dtype=torch.long),
         "state": torch.stack([s["state"] for s in samples], dim=0),
         "action_curr": torch.stack([s["action_curr"] for s in samples], dim=0),
         "action_mid": torch.stack([s["action_mid"] for s in samples], dim=0),

@@ -18,7 +18,7 @@ vlm:
   load_in_4bit: false
   num_cond_tokens: 32
   history_fps: 1.0
-  max_history_frames: 24
+  max_history_frames: 12
   max_history_sec: 60.0
   vlm_image_size: [224, 224]
 dit:
@@ -53,7 +53,7 @@ train:
   warmup_steps: 150
   total_steps: 3000
   bf16: true
-  grad_checkpointing: false
+  grad_checkpointing: true
   num_workers: 6
   mode_probs: [0.45, 0.15, 0.20, 0.20]
   lambda_ff: 0.5

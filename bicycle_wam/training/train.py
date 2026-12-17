@@ -84,6 +84,7 @@ def evaluate_validation(
                 z_curr=z_t,
                 history_frames=batch["history_frames"],
                 history_timestamps=batch["history_timestamps"],
+                history_lengths=batch.get("history_lengths", None),
             )
             dit_dtype = model.dit.action_in.weight.dtype
             q_curr = batch["state"].to(dit_dtype)

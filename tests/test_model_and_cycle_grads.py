@@ -92,3 +92,35 @@ def test_all_four_modes_and_cycle_gradient_coupling(tmp_path: Path):
         loaded_init.dit.action_head.weight,
         model.dit.action_head.weight,
     )
+
+
+def test_vlm_base_model_bypasses_lm_head():
+    import torch.nn as nn
+
+    class _DummyCausal(nn.Module):
+        def __init__(self, trunk: nn.Module) -> None:
+            super().__init__()
+            self.model = trunk
+            self.lm_head = nn.Linear(8, 1000)
+
+    class _DummyPeft(nn.Module):
+        def __init__(self, base: nn.Module) -> None:
+            super().__init__()
+            self.base = base
+
+        def get_base_model(self) -> nn.Module:
+            return self.base
+
+    cfg = BiCycleWAMConfig.tiny_test_config()
+    model = BiCycleLiLaWAM(cfg)
+    enc = model.vlm_encoder
+
+    inner_trunk = nn.Linear(8, 8)
+    causal_wrapper = _DummyCausal(inner_trunk)
+    enc.backbone = causal_wrapper
+    assert enc._get_vlm_base_model() is inner_trunk
+
+    peft_wrapper = _DummyPeft(causal_wrapper)
+    enc.backbone = peft_wrapper
+    assert enc._get_vlm_base_model() is inner_trunk
+

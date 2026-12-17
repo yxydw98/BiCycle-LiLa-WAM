@@ -91,6 +91,7 @@ class BiCycleLossComputer:
             z_curr=z_t,
             history_frames=batch.get("history_frames", None),  # type: ignore[arg-type]
             history_timestamps=batch.get("history_timestamps", None),  # type: ignore[arg-type]
+            history_lengths=batch.get("history_lengths", None),  # type: ignore[arg-type]
         )
 
         # Normalize dtypes with DiT weights

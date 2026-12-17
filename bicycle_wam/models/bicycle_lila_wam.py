@@ -57,7 +57,14 @@ class BiCycleLiLaWAM(nn.Module):
         if not self.vlm_encoder.is_stub:
             backbone = self.vlm_encoder.backbone
             if enabled:
-                if hasattr(backbone, "gradient_checkpointing_enable"):
+                if hasattr(backbone, "activation_checkpointing_enable"):
+                    try:
+                        backbone.activation_checkpointing_enable(
+                            gradient_checkpointing_kwargs={"use_reentrant": False}
+                        )
+                    except TypeError:
+                        backbone.activation_checkpointing_enable()
+                elif hasattr(backbone, "gradient_checkpointing_enable"):
                     try:
                         backbone.gradient_checkpointing_enable(
                             gradient_checkpointing_kwargs={"use_reentrant": False}
@@ -67,7 +74,9 @@ class BiCycleLiLaWAM(nn.Module):
                 if hasattr(backbone, "enable_input_require_grads"):
                     backbone.enable_input_require_grads()
             else:
-                if hasattr(backbone, "gradient_checkpointing_disable"):
+                if hasattr(backbone, "activation_checkpointing_disable"):
+                    backbone.activation_checkpointing_disable()
+                elif hasattr(backbone, "gradient_checkpointing_disable"):
                     backbone.gradient_checkpointing_disable()
 
     def drop_training_decoders(self) -> None:
@@ -126,6 +135,7 @@ class BiCycleLiLaWAM(nn.Module):
         history_timestamps: Optional[torch.Tensor] = None,
         kv_cache: Optional[KVPrefixCache] = None,
         vlm_refresh_interval: int = 1,
+        history_lengths: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[KVPrefixCache]]:
         return self.vlm_encoder(
             images_by_cam=images_by_cam,
@@ -135,6 +145,7 @@ class BiCycleLiLaWAM(nn.Module):
             history_timestamps=history_timestamps,
             kv_cache=kv_cache,
             vlm_refresh_interval=vlm_refresh_interval,
+            history_lengths=history_lengths,
         )
 
     def forward_fwd_joint(

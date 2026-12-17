@@ -215,3 +215,27 @@ def test_natural_language_task_matching_and_subset_selection(tmp_path: Path):
     selected = select_lerobot_episode_indices(meta_dir, list(nl_cases.values()))
     assert selected == list(range(len(nl_cases)))
 
+
+def test_history_subsampling_and_lengths_collate():
+    from bicycle_wam.data.robodojo_dataset import (
+        SyntheticRoboDojoDataset,
+        _sample_history_indices,
+        collate_robodojo_batch,
+    )
+
+    hist = _sample_history_indices(t=800, stride=25, max_frames=12)
+    assert len(hist) == 12
+    assert hist[0] == 0 and hist[-1] == 800
+    assert hist == sorted(hist)
+
+    cfg = BiCycleWAMConfig.tiny_test_config()
+    ds = SyntheticRoboDojoDataset(cfg, num_episodes=2, episode_len=40, seed=0)
+    s_short = ds[0]
+    s_long = ds[len(ds) // 2 - 1]
+    batch = collate_robodojo_batch([s_short, s_long])
+    assert "history_lengths" in batch
+    assert batch["history_lengths"].tolist() == [
+        s_short["history_frames"].shape[0],
+        s_long["history_frames"].shape[0],
+    ]
+

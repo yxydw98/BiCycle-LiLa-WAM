@@ -16,7 +16,7 @@ vlm:
   load_in_4bit: false
   num_cond_tokens: 32
   history_fps: 1.0
-  max_history_frames: 24
+  max_history_frames: 12
   max_history_sec: 60.0
   vlm_image_size: [224, 224]
 dit:
