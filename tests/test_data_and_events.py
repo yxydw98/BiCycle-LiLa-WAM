@@ -158,3 +158,27 @@ def test_end_to_end_training_eval_and_vram_smoke(tmp_path: Path):
     prof = json.loads(proc.stdout)
     assert prof["device"] == "cpu"
     assert prof["inference_fast_ms"] > 0
+
+
+def test_lerobot_subset_selection_and_patterns(tmp_path: Path):
+    from scripts.download_robodojo_subset import (
+        build_episode_patterns,
+        select_lerobot_episode_indices,
+    )
+
+    meta_dir = tmp_path / "data" / "RoboDojo_lerobot_v21_video" / "meta"
+    meta_dir.mkdir(parents=True)
+    with (meta_dir / "tasks.jsonl").open("w", encoding="utf-8") as f:
+        f.write(json.dumps({"task_index": 0, "task": "insert_key: pick key and insert"}) + "\n")
+        f.write(json.dumps({"task_index": 1, "task": "unrelated_task"}) + "\n")
+    with (meta_dir / "episodes.jsonl").open("w", encoding="utf-8") as f:
+        f.write(json.dumps({"episode_index": 0, "tasks": ["insert_key: pick key and insert"], "length": 100}) + "\n")
+        f.write(json.dumps({"episode_index": 1, "tasks": ["unrelated_task"], "length": 80}) + "\n")
+        f.write(json.dumps({"episode_index": 12, "tasks": ["cover_blocks"], "length": 120}) + "\n")
+
+    matched = select_lerobot_episode_indices(meta_dir, ["insert_key", "cover_blocks"])
+    assert matched == [0, 12]
+    pats = build_episode_patterns(matched)
+    assert "data/RoboDojo_lerobot_v21_video/data/*/episode_000000.parquet" in pats
+    assert "data/RoboDojo_lerobot_v21_video/videos/*/*/episode_000012.mp4" in pats
+

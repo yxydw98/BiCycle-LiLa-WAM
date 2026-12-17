@@ -42,6 +42,21 @@ def _chunk_to_action_dicts(chunk: np.ndarray) -> List[Dict[str, np.ndarray]]:
     return out
 
 
+def _resolve_path(raw_path: Optional[str]) -> Optional[Path]:
+    if not raw_path:
+        return None
+    p = Path(raw_path)
+    if p.exists():
+        return p
+    adapter_dir = Path(__file__).resolve().parent
+    repo_root = Path(__file__).resolve().parents[2]
+    for base in (adapter_dir, repo_root):
+        cand = base / p
+        if cand.exists():
+            return cand
+    return None
+
+
 class Model:
     """XPolicyLab-compliant policy wrapper around BiCycleLiLaWAM + AdaptiveBiRRTPlanner."""
 
@@ -50,8 +65,8 @@ class Model:
         dev_str = self.model_cfg.get("device") or ("cuda:0" if torch.cuda.is_available() else "cpu")
         self.device = torch.device(dev_str)
 
-        ckpt_path = self.model_cfg.get("checkpoint_path")
-        if ckpt_path and Path(ckpt_path).exists():
+        ckpt_path = _resolve_path(self.model_cfg.get("checkpoint_path"))
+        if ckpt_path is not None:
             self.model, info = BiCycleLiLaWAM.load_bundle(ckpt_path, device=self.device, init_only=True)
             stats = info.get("stats")
             self.normalizer = (
@@ -61,8 +76,8 @@ class Model:
             )
         else:
             # Allow synthetic/tiny initialization for XPolicyLab debug smoke testing
-            cfg_path = self.model_cfg.get("config_path")
-            if cfg_path and Path(cfg_path).exists():
+            cfg_path = _resolve_path(self.model_cfg.get("config_path"))
+            if cfg_path is not None and not self.model_cfg.get("use_tiny_stub", False):
                 cfg = BiCycleWAMConfig.from_yaml(cfg_path)
             else:
                 cfg = BiCycleWAMConfig.tiny_test_config()

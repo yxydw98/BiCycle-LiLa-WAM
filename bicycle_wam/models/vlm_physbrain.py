@@ -248,6 +248,11 @@ class PhysBrainMemoryEncoder(nn.Module):
             for p in model.parameters():
                 p.requires_grad = False
 
+        if cfg.load_in_4bit and cfg.use_lora:
+            from peft import prepare_model_for_kbit_training
+
+            model = prepare_model_for_kbit_training(model)
+
         if cfg.use_lora:
             from peft import LoraConfig, get_peft_model
 
@@ -308,8 +313,9 @@ class PhysBrainMemoryEncoder(nn.Module):
     ) -> Tuple[torch.Tensor, Optional[KVPrefixCache]]:
         bsz = curr_head.shape[0]
         target_hw = tuple(self.cfg.vlm_image_size)
-        texts: List[str] = []
-        images_batch: List[List[Image.Image]] = []
+        messages_batch: List[List[Dict[str, Any]]] = []
+        flat_images: List[Image.Image] = []
+        plain_prompts: List[str] = []
 
         for b in range(bsz):
             imgs: List[Image.Image] = []
@@ -326,25 +332,45 @@ class PhysBrainMemoryEncoder(nn.Module):
             imgs.append(self._tensor_to_pil(curr_head[b], target_hw))
             imgs.append(self._tensor_to_pil(curr_left[b], target_hw))
             imgs.append(self._tensor_to_pil(curr_right[b], target_hw))
-            images_batch.append(imgs)
+            flat_images.extend(imgs)
 
             prompt_text = format_multimodal_history(instructions[b], ts_list, num_curr_views=3)
-            if hasattr(self.processor, "apply_chat_template"):
-                content = [{"type": "image"} for _ in imgs] + [{"type": "text", "text": prompt_text}]
-                msg = [{"role": "user", "content": content}]
-                chat_str = self.processor.apply_chat_template(
-                    msg, tokenize=False, add_generation_prompt=True
-                )
-            else:  # pragma: no cover
-                chat_str = prompt_text
-            texts.append(chat_str)
+            plain_prompts.append(prompt_text)
+            content = [{"type": "image", "image": im} for im in imgs] + [
+                {"type": "text", "text": prompt_text}
+            ]
+            messages_batch.append([{"role": "user", "content": content}])
 
-        inputs = self.processor(
-            text=texts,
-            images=images_batch,
-            return_tensors="pt",
-            padding=True,
-        )
+        # Canonical Qwen3-VL path: apply_chat_template(tokenize=True) avoids transformers #41709 nested-image bug
+        inputs = None
+        if hasattr(self.processor, "apply_chat_template"):
+            try:
+                inputs = self.processor.apply_chat_template(
+                    messages_batch,
+                    tokenize=True,
+                    add_generation_prompt=True,
+                    return_dict=True,
+                    return_tensors="pt",
+                    padding=True,
+                )
+            except TypeError:
+                texts = [
+                    self.processor.apply_chat_template(msg, tokenize=False, add_generation_prompt=True)
+                    for msg in messages_batch
+                ]
+                inputs = self.processor(
+                    text=texts,
+                    images=flat_images,
+                    return_tensors="pt",
+                    padding=True,
+                )
+        if inputs is None:
+            inputs = self.processor(
+                text=plain_prompts,
+                images=flat_images,
+                return_tensors="pt",
+                padding=True,
+            )
         device = next(self.backbone.parameters()).device
         inputs = {k: v.to(device) if torch.is_tensor(v) else v for k, v in inputs.items()}
 
