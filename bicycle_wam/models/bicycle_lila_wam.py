@@ -105,15 +105,33 @@ class BiCycleLiLaWAM(nn.Module):
                     p.requires_grad = not self.cfg.vlm.freeze_backbone
 
     def parameter_groups(self) -> List[Dict[str, Any]]:
-        """Split trainable parameters into expert LR and low-LR VLM LoRA groups."""
+        """Split trainable parameters into expert, stabilized adapter (Stage 2+), and VLM LoRA groups."""
         vlm_lora_params = [p for p in self.vlm_encoder.vlm_lora_parameters() if p.requires_grad]
         vlm_lora_ids = {id(p) for p in vlm_lora_params}
+
+        scale = float(self.cfg.train.adapter_lr_scale)
+        use_slow_adapter = self.cfg.train.stage >= 2 and 0.0 < scale < 1.0
+        adapter_params: List[torch.nn.Parameter] = []
+        adapter_ids = set()
+        if use_slow_adapter:
+            for mod in (self.adapter, self.vision_encoder):
+                for p in mod.parameters():
+                    if p.requires_grad and id(p) not in vlm_lora_ids and id(p) not in adapter_ids:
+                        adapter_params.append(p)
+                        adapter_ids.add(id(p))
+
         expert_params = [
-            p for p in self.parameters() if p.requires_grad and id(p) not in vlm_lora_ids
+            p
+            for p in self.parameters()
+            if p.requires_grad and id(p) not in vlm_lora_ids and id(p) not in adapter_ids
         ]
-        groups: List[Dict[str, Any]] = [
-            {"params": expert_params, "lr": self.cfg.train.lr_expert, "name": "expert"}
-        ]
+        groups: List[Dict[str, Any]] = []
+        if expert_params:
+            groups.append({"params": expert_params, "lr": self.cfg.train.lr_expert, "name": "expert"})
+        if adapter_params:
+            groups.append(
+                {"params": adapter_params, "lr": self.cfg.train.lr_expert * scale, "name": "adapter"}
+            )
         if vlm_lora_params and self.cfg.train.lr_vlm_lora > 0:
             groups.append(
                 {"params": vlm_lora_params, "lr": self.cfg.train.lr_vlm_lora, "name": "vlm_lora"}

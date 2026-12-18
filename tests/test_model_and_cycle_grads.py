@@ -124,3 +124,41 @@ def test_vlm_base_model_bypasses_lm_head():
     enc.backbone = peft_wrapper
     assert enc._get_vlm_base_model() is inner_trunk
 
+
+def test_stage2_parameter_groups_stabilize_adapter_lr():
+    cfg = BiCycleWAMConfig.tiny_test_config()
+    cfg.train.lr_expert = 4.0e-5
+    cfg.train.lr_vlm_lora = 8.0e-6
+    cfg.train.adapter_lr_scale = 0.25
+
+    model = BiCycleLiLaWAM(cfg)
+
+    # Stage 1: single expert group covering all trainable params
+    model.configure_stage(1)
+    g1 = model.parameter_groups()
+    assert [g["name"] for g in g1] == ["expert"]
+    g1_ids = [id(p) for g in g1 for p in g["params"]]
+    req_ids_1 = {id(p) for p in model.parameters() if p.requires_grad}
+    assert len(g1_ids) == len(set(g1_ids))
+    assert set(g1_ids) == req_ids_1
+
+    # Stage 2: expert (4e-5), adapter (1e-5), vlm_lora (8e-6)
+    model.configure_stage(2)
+    g2 = model.parameter_groups()
+    by_name = {g["name"]: g for g in g2}
+    assert set(by_name.keys()) == {"expert", "adapter", "vlm_lora"}
+    assert abs(by_name["expert"]["lr"] - 4.0e-5) < 1e-12
+    assert abs(by_name["adapter"]["lr"] - 1.0e-5) < 1e-12
+    assert abs(by_name["vlm_lora"]["lr"] - 8.0e-6) < 1e-12
+
+    g2_ids = [id(p) for g in g2 for p in g["params"]]
+    assert len(g2_ids) == len(set(g2_ids))
+    req_ids_2 = {id(p) for p in model.parameters() if p.requires_grad}
+    assert set(g2_ids) == req_ids_2
+
+    adapter_group_ids = {id(p) for p in by_name["adapter"]["params"]}
+    for p in model.adapter.parameters():
+        if p.requires_grad:
+            assert id(p) in adapter_group_ids
+
+

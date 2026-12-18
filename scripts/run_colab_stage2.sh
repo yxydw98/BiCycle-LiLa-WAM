@@ -40,9 +40,15 @@ if [ -f "$DRIVE_CKPT_DIR/latest/model.pt" ]; then
     SRC_ARGS=(--resume "$DRIVE_CKPT_DIR/latest")
 elif [ -f "$STAGE1_DRIVE_CKPT_DIR/latest/model.pt" ]; then
     echo "=== Step B: Initializing Stage 2 from Stage 1 Drive checkpoint ($STAGE1_DRIVE_CKPT_DIR/latest) ==="
+    if [ -f "$DRIVE_CKPT_DIR/metrics.jsonl" ]; then
+        mv "$DRIVE_CKPT_DIR/metrics.jsonl" "$DRIVE_CKPT_DIR/metrics_archived_$(date +%Y%m%d_%H%M%S).jsonl"
+    fi
     SRC_ARGS=(--init-from "$STAGE1_DRIVE_CKPT_DIR/latest")
 elif [ -f "/content/outputs/stage1/latest/model.pt" ]; then
     echo "=== Step B: Initializing Stage 2 from local Stage 1 checkpoint (/content/outputs/stage1/latest) ==="
+    if [ -f "$DRIVE_CKPT_DIR/metrics.jsonl" ]; then
+        mv "$DRIVE_CKPT_DIR/metrics.jsonl" "$DRIVE_CKPT_DIR/metrics_archived_$(date +%Y%m%d_%H%M%S).jsonl"
+    fi
     SRC_ARGS=(--init-from "/content/outputs/stage1/latest")
 else
     echo "ERROR: No Stage 1 checkpoint found at '$STAGE1_DRIVE_CKPT_DIR/latest/model.pt' or '/content/outputs/stage1/latest/model.pt', and no Stage 2 checkpoint found at '$DRIVE_CKPT_DIR/latest/model.pt'." >&2

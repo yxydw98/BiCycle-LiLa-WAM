@@ -18,7 +18,7 @@ vlm:
   load_in_4bit: false
   num_cond_tokens: 32
   history_fps: 1.0
-  max_history_frames: 24
+  max_history_frames: 12
   max_history_sec: 60.0
   vlm_image_size: [224, 224]
 dit:
@@ -50,6 +50,7 @@ train:
   grad_accum_steps: 8
   lr_expert: 4.0e-5
   lr_vlm_lora: 1.0e-5
+  adapter_lr_scale: 0.25
   warmup_steps: 300
   total_steps: 45000
   bf16: true

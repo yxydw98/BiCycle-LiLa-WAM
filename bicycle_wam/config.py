@@ -101,6 +101,7 @@ class TrainConfig:
     grad_accum_steps: int = 4
     lr_expert: float = 2e-4
     lr_vlm_lora: float = 2e-5
+    adapter_lr_scale: float = 0.25  # Stage 2+ multiplier on lr_expert for adapter + vision projections
     min_lr_ratio: float = 0.05
     warmup_steps: int = 500
     total_steps: int = 30000
