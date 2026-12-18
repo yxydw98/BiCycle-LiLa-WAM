@@ -22,8 +22,20 @@ from bicycle_wam.data import (
     RoboDojoDataset,
     SyntheticRoboDojoDataset,
 )
+from bicycle_wam.data.robodojo_dataset import PRECISION_TASKS
 from bicycle_wam.inference import AdaptiveBiRRTPlanner
 from bicycle_wam.models import BiCycleLiLaWAM
+from bicycle_wam.training.train import _build_stratified_val_subset
+
+
+def _summarize_bucket(bucket: Dict[str, List[float]]) -> Dict[str, Any]:
+    bridges = bucket["bridge"]
+    return {
+        "count": len(bucket["l1"]),
+        "action_l1": float(np.mean(bucket["l1"])),
+        "action_mse": float(np.mean(bucket["mse"])),
+        "mean_birrt_bridge_dist": float(np.mean(bridges)) if bridges else float("nan"),
+    }
 
 
 @torch.no_grad()
@@ -51,8 +63,9 @@ def evaluate_checkpoint(
     else:
         ds = RoboDojoDataset(model.cfg, data_root=data_root, normalizer=norm, split="val")
 
+    eval_ds = _build_stratified_val_subset(ds, max_samples=max_samples)
     modes = ["fast", "birrt"]
-    results: Dict[str, Dict[str, float]] = {}
+    results: Dict[str, Dict[str, Any]] = {}
 
     for mode in modes:
         planner = AdaptiveBiRRTPlanner(model, norm, device=device)
@@ -61,11 +74,21 @@ def evaluate_checkpoint(
         latencies: List[float] = []
         fdm_disagrees: List[float] = []
         bridge_dists: List[float] = []
+        task_buckets: Dict[str, Dict[str, List[float]]] = {}
+        group_buckets: Dict[str, Dict[str, List[float]]] = {
+            "precision": {"l1": [], "mse": [], "bridge": []},
+            "non_precision": {"l1": [], "mse": [], "bridge": []},
+        }
 
-        n_eval = min(max_samples, len(ds))
+        n_eval = len(eval_ds)
         for i in range(n_eval):
             planner.reset(env_idx=0)
-            sample = ds[i]
+            sample = eval_ds[i]
+            task_name = str(sample.get("task_name", "unknown"))
+            grp_name = "precision" if task_name in PRECISION_TASKS else "non_precision"
+            t_bucket = task_buckets.setdefault(task_name, {"l1": [], "mse": [], "bridge": []})
+            g_bucket = group_buckets[grp_name]
+
             # Feed available history frames first so planner memory matches training
             n_hist = sample["history_frames"].shape[0]
             for h_idx in range(n_hist):
@@ -112,10 +135,18 @@ def evaluate_checkpoint(
             mse = float(np.mean((pred_chunk - gt_chunk) ** 2))
             l1_errs.append(l1)
             mse_errs.append(mse)
+            t_bucket["l1"].append(l1)
+            t_bucket["mse"].append(mse)
+            g_bucket["l1"].append(l1)
+            g_bucket["mse"].append(mse)
+
             latencies.append(float(tel["latency_ms"]))
             fdm_disagrees.append(float(tel["fdm_disagreement"]))
-            if not np.isnan(tel["birrt_bridge_dist"]):
-                bridge_dists.append(float(tel["birrt_bridge_dist"]))
+            b_dist = float(tel["birrt_bridge_dist"])
+            if not np.isnan(b_dist):
+                bridge_dists.append(b_dist)
+                t_bucket["bridge"].append(b_dist)
+                g_bucket["bridge"].append(b_dist)
 
         results[mode] = {
             "action_l1": float(np.mean(l1_errs)),
@@ -123,12 +154,18 @@ def evaluate_checkpoint(
             "mean_latency_ms": float(np.mean(latencies)),
             "mean_fdm_disagreement": float(np.mean(fdm_disagrees)),
             "mean_birrt_bridge_dist": float(np.mean(bridge_dists)) if bridge_dists else float("nan"),
+            "by_task": {t: _summarize_bucket(task_buckets[t]) for t in sorted(task_buckets.keys())},
+            "by_group": {
+                g: _summarize_bucket(b)
+                for g, b in group_buckets.items()
+                if len(b["l1"]) > 0
+            },
         }
 
     report = {
         "bundle_dir": str(bundle_dir),
         "step": info.get("step", 0),
-        "num_eval_samples": min(max_samples, len(ds)),
+        "num_eval_samples": len(eval_ds),
         "modes": results,
     }
     if out_json:

@@ -9,11 +9,12 @@ import math
 import shutil
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
+import numpy as np
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
 from bicycle_wam.config import BiCycleWAMConfig
 from bicycle_wam.data import (
@@ -56,6 +57,61 @@ def build_cosine_scheduler(
         return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
 
     return torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
+
+
+def _build_stratified_val_subset(val_ds: Any, max_samples: int) -> Any:
+    """Build a task-balanced evenly spaced validation Subset capped at max_samples."""
+    if max_samples <= 0:
+        return Subset(val_ds, [])
+    n_total = len(val_ds)
+    if n_total <= max_samples:
+        return val_ds
+
+    if hasattr(val_ds, "episodes") and hasattr(val_ds, "index_map"):
+        by_task: Dict[str, List[int]] = {}
+        for ds_idx, (ep_idx, _) in enumerate(val_ds.index_map):
+            task_name = str(val_ds.episodes[ep_idx].get("task_name", "unknown"))
+            by_task.setdefault(task_name, []).append(ds_idx)
+
+        task_names = sorted(by_task.keys())
+        if task_names:
+            quotas: Dict[str, int] = {t: 0 for t in task_names}
+            remaining = min(max_samples, n_total)
+            active = list(task_names)
+            while remaining > 0 and active:
+                base = max(1, remaining // len(active))
+                next_active: List[str] = []
+                for t in active:
+                    if remaining <= 0:
+                        break
+                    avail = len(by_task[t]) - quotas[t]
+                    take = min(avail, base, remaining)
+                    quotas[t] += take
+                    remaining -= take
+                    if len(by_task[t]) > quotas[t]:
+                        next_active.append(t)
+                active = next_active
+
+            selected: List[int] = []
+            for t in task_names:
+                q = quotas[t]
+                if q <= 0:
+                    continue
+                idxs = by_task[t]
+                if q >= len(idxs):
+                    selected.extend(idxs)
+                else:
+                    positions = np.linspace(0, len(idxs) - 1, q, dtype=int).tolist()
+                    used_pos = set()
+                    for p in positions:
+                        while p in used_pos and p + 1 < len(idxs):
+                            p += 1
+                        used_pos.add(p)
+                        selected.append(idxs[p])
+            return Subset(val_ds, sorted(selected))
+
+    idxs = np.linspace(0, n_total - 1, max_samples, dtype=int).tolist()
+    return Subset(val_ds, idxs)
 
 
 @torch.no_grad()
@@ -136,6 +192,9 @@ def evaluate_validation(
             meet_cos_list.append(float(meet_cos.item()))
 
     model.train()
+    if model.cfg.vision.freeze:
+        model.vision_encoder.backbone.eval()
+
     def _mean(xs):
         return float(sum(xs) / max(1, len(xs)))
 
@@ -191,19 +250,24 @@ def run_training(
     trainer_state: Optional[Dict[str, Any]] = None
 
     if resume_dir:
-        logger.info("Resuming training from %s", resume_dir)
         model, info = BiCycleLiLaWAM.load_bundle(
             resume_dir, device=device, init_only=False, override_cfg=cfg
         )
         start_step = int(info["step"])
         loaded_stats = info.get("stats")
         trainer_state = info.get("trainer_state")
+        logger.info("Resuming Stage %d from %s at step %d", cfg.train.stage, resume_dir, start_step)
     elif init_from_dir:
-        logger.info("Initializing weights for Stage %d from %s", cfg.train.stage, init_from_dir)
         model, info = BiCycleLiLaWAM.load_bundle(
             init_from_dir, device=device, init_only=True, override_cfg=cfg
         )
         loaded_stats = info.get("stats")
+        logger.info(
+            "Initialized Stage %d weights from %s (source step %s)",
+            cfg.train.stage,
+            init_from_dir,
+            info.get("step", 0),
+        )
     else:
         model = BiCycleLiLaWAM(cfg).to(device)
 
@@ -240,17 +304,29 @@ def run_training(
         collate_fn=collate_robodojo_batch,
         drop_last=len(train_ds) >= cfg.train.micro_batch_size,
     )
+    val_eval_samples = max(cfg.train.micro_batch_size * 4, 64)
+    val_subset = _build_stratified_val_subset(val_ds, max_samples=val_eval_samples)
+    val_max_batches = max(4, math.ceil(len(val_subset) / max(1, cfg.train.micro_batch_size)))
     val_loader = DataLoader(
-        val_ds,
+        val_subset,
         batch_size=cfg.train.micro_batch_size,
         shuffle=False,
-        num_workers=0,
+        num_workers=min(2, num_workers),
         pin_memory=(device.type == "cuda"),
+        persistent_workers=False,
         collate_fn=collate_robodojo_batch,
     )
 
     # 3. Optimizer & Scheduler
     param_groups = model.parameter_groups()
+    for grp in param_groups:
+        n_p = sum(p.numel() for p in grp["params"])
+        logger.info(
+            "Optimizer group '%s': %.2fM trainable params (lr=%.2e)",
+            grp.get("name", "unnamed"),
+            n_p / 1e6,
+            float(grp.get("lr", 0.0)),
+        )
     optimizer = torch.optim.AdamW(
         param_groups,
         weight_decay=cfg.train.weight_decay,
@@ -273,10 +349,14 @@ def run_training(
 
     # 4. Training loop (step-driven for exact budget & stage control)
     model.train()
+    if cfg.vision.freeze:
+        model.vision_encoder.backbone.eval()
     optimizer.zero_grad(set_to_none=True)
     data_iter = iter(train_loader)
     step = start_step
     last_metrics: Dict[str, float] = {}
+    window_metrics: Dict[str, float] = {}
+    window_steps = 0
     val_metrics: Dict[str, float] = {}
     t_start = time.time()
 
@@ -316,21 +396,30 @@ def run_training(
         scheduler.step()
         optimizer.zero_grad(set_to_none=True)
         step += 1
+        for mk, mv in accum_metrics.items():
+            window_metrics[mk] = window_metrics.get(mk, 0.0) + mv
+        window_steps += 1
         last_metrics = accum_metrics
 
         if step % cfg.train.log_every_steps == 0 or step == cfg.train.total_steps:
+            avg_metrics = {
+                mk: mv / float(max(1, window_steps)) for mk, mv in window_metrics.items()
+            }
+            last_metrics = avg_metrics
+            window_metrics.clear()
+            window_steps = 0
             elapsed = time.time() - t_start
             logger.info(
                 "[Stage %d] step=%d/%d loss=%.4f (fwd=%.4f fdm=%.4f idm=%.4f cyc=%.4f birrt=%.4f) %.1fs",
                 cfg.train.stage,
                 step,
                 cfg.train.total_steps,
-                last_metrics.get("loss_total", 0.0),
-                last_metrics.get("loss_fm_fwd", 0.0),
-                last_metrics.get("loss_fdm", 0.0),
-                last_metrics.get("loss_idm", 0.0),
-                last_metrics.get("loss_cycle", 0.0),
-                last_metrics.get("loss_birrt", 0.0),
+                avg_metrics.get("loss_total", 0.0),
+                avg_metrics.get("loss_fm_fwd", 0.0),
+                avg_metrics.get("loss_fdm", 0.0),
+                avg_metrics.get("loss_idm", 0.0),
+                avg_metrics.get("loss_cycle", 0.0),
+                avg_metrics.get("loss_birrt", 0.0),
                 elapsed,
             )
             train_rec = {
@@ -338,14 +427,20 @@ def run_training(
                 "stage": cfg.train.stage,
                 "step": step,
                 "elapsed_s": elapsed,
-                **last_metrics,
+                **avg_metrics,
             }
             _append_jsonl(metrics_local_path, train_rec)
             if metrics_drive_path is not None:
                 _append_jsonl(metrics_drive_path, train_rec)
 
         if step % cfg.train.eval_every_steps == 0 or step == cfg.train.total_steps:
-            val_metrics = evaluate_validation(model, val_loader, device=device, use_bf16=use_bf16)
+            val_metrics = evaluate_validation(
+                model,
+                val_loader,
+                device=device,
+                use_bf16=use_bf16,
+                max_batches=val_max_batches,
+            )
             logger.info("Validation @ step %d: %s", step, val_metrics)
             val_rec = {
                 "type": "val",

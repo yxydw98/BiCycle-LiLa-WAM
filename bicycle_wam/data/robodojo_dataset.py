@@ -202,6 +202,117 @@ def _sample_history_indices(t: int, stride: int, max_frames: int) -> List[int]:
     return out
 
 
+def _group_frame_clusters(
+    sorted_indices: Sequence[int],
+    max_gap: int = 45,
+) -> List[Tuple[int, int]]:
+    """Group sorted frame indices into (cluster_start, cluster_end) ranges within max_gap."""
+    if not sorted_indices:
+        return []
+    clusters: List[Tuple[int, int]] = []
+    c_start = int(sorted_indices[0])
+    c_end = c_start
+    for raw_idx in sorted_indices[1:]:
+        idx = int(raw_idx)
+        if idx - c_end <= max_gap:
+            c_end = idx
+        else:
+            clusters.append((c_start, c_end))
+            c_start = idx
+            c_end = idx
+    clusters.append((c_start, c_end))
+    return clusters
+
+
+def _decode_clusters_from_container(
+    container: Any,
+    stream: Any,
+    unique_sorted: Sequence[int],
+    fps_fallback: float,
+    max_gap: int = 45,
+    seek_threshold: int = 45,
+) -> Dict[int, np.ndarray]:
+    """Decode requested frame indices using per-cluster backward keyframe seeking with huge-GOP guard."""
+    if not unique_sorted:
+        return {}
+
+    avg_rate = getattr(stream, "average_rate", None)
+    fps_val = float(avg_rate) if avg_rate else fps_fallback
+    time_base = getattr(stream, "time_base", None)
+    target_set = set(int(i) for i in unique_sorted)
+    max_target = int(unique_sorted[-1])
+    clusters = _group_frame_clusters(unique_sorted, max_gap=max_gap)
+
+    result: Dict[int, np.ndarray] = {}
+    last_decoded_idx = -1
+    allow_seek = bool(time_base is not None and fps_val > 0)
+    frame_iter = None
+
+    try:
+        for c_start, c_end in clusters:
+            cluster_targets = [
+                int(i) for i in unique_sorted if c_start <= int(i) <= c_end and int(i) not in result
+            ]
+            if not cluster_targets:
+                continue
+
+            need_seek = (
+                allow_seek
+                and (c_start > 30)
+                and (last_decoded_idx < 0 or (c_start - last_decoded_idx) > seek_threshold)
+            )
+            if need_seek:
+                seek_frame = max(0, c_start - 2)
+                target_pts = int(round((seek_frame / fps_val) / float(time_base)))
+                container.seek(target_pts, stream=stream, backward=True, any_frame=False)
+                frame_iter = container.decode(video=0)
+            elif frame_iter is None:
+                frame_iter = container.decode(video=0)
+
+            first_after_seek = need_seek
+            for frame in frame_iter:
+                if frame.pts is not None and time_base is not None and fps_val > 0:
+                    f_idx = int(round(float(frame.pts * time_base) * fps_val))
+                else:
+                    f_idx = last_decoded_idx + 1
+
+                if first_after_seek:
+                    first_after_seek = False
+                    if last_decoded_idx >= 0 and f_idx <= last_decoded_idx:
+                        allow_seek = False
+
+                last_decoded_idx = max(last_decoded_idx, f_idx)
+                if f_idx in target_set and f_idx not in result:
+                    result[f_idx] = frame.to_ndarray(format="rgb24")
+
+                if len(result) == len(target_set):
+                    return result
+
+                if allow_seek:
+                    if all(t in result for t in cluster_targets) or f_idx > c_end + 2:
+                        break
+                else:
+                    if f_idx > max_target + 2:
+                        break
+
+            if not allow_seek:
+                break
+    except Exception:
+        result.clear()
+
+    if len(result) < len(target_set):
+        container.seek(0)
+        for f_idx, frame in enumerate(container.decode(video=0)):
+            if f_idx in target_set and f_idx not in result:
+                result[f_idx] = frame.to_ndarray(format="rgb24")
+                if len(result) == len(target_set):
+                    break
+            if f_idx > max_target + 2:
+                break
+
+    return result
+
+
 class SyntheticRoboDojoDataset(Dataset):
     """Deterministic synthetic dual-arm ARX X5 trajectories for CPU/GPU tests & profiling."""
 
@@ -655,41 +766,14 @@ class RoboDojoDataset(Dataset):
                     out[cam][idx] = np.zeros((h, w, 3), dtype=np.uint8)
                 continue
 
-            target_set = set(unique_sorted)
-            min_idx = unique_sorted[0]
-            max_idx = unique_sorted[-1]
             with av.open(str(vpath)) as container:
                 stream = container.streams.video[0]
-                fps_val = float(stream.average_rate) if stream.average_rate else self.fps
-                used_seek = False
-                if min_idx > 30 and stream.time_base is not None and fps_val > 0:
-                    seek_frame = max(0, min_idx - 2)
-                    target_pts = int(round((seek_frame / fps_val) / float(stream.time_base)))
-                    try:
-                        container.seek(target_pts, stream=stream, backward=True, any_frame=False)
-                        used_seek = True
-                        for frame in container.decode(video=0):
-                            if frame.pts is None:
-                                continue
-                            f_idx = int(round(float(frame.pts * stream.time_base) * fps_val))
-                            if f_idx in target_set:
-                                out[cam][f_idx] = frame.to_ndarray(format="rgb24")
-                                if len(out[cam]) == len(target_set):
-                                    break
-                            if f_idx > max_idx + 2:
-                                break
-                    except Exception:
-                        out[cam].clear()
-                        used_seek = False
-
-                if not used_seek or len(out[cam]) < len(target_set):
-                    if used_seek:
-                        container.seek(0)
-                    for f_idx, frame in enumerate(container.decode(video=0)):
-                        if f_idx in target_set and f_idx not in out[cam]:
-                            out[cam][f_idx] = frame.to_ndarray(format="rgb24")
-                            if len(out[cam]) == len(target_set):
-                                break
+                out[cam] = _decode_clusters_from_container(
+                    container=container,
+                    stream=stream,
+                    unique_sorted=unique_sorted,
+                    fps_fallback=self.fps,
+                )
         return out
 
     def __len__(self) -> int:

@@ -239,3 +239,126 @@ def test_history_subsampling_and_lengths_collate():
         s_long["history_frames"].shape[0],
     ]
 
+
+def test_adaptive_cluster_video_decoding():
+    from fractions import Fraction
+
+    from bicycle_wam.data.robodojo_dataset import (
+        _decode_clusters_from_container,
+        _group_frame_clusters,
+    )
+
+    assert _group_frame_clusters([]) == []
+    assert _group_frame_clusters([0, 20, 40]) == [(0, 40)]
+    assert _group_frame_clusters([0, 25, 120, 140, 240, 360, 376], max_gap=45) == [
+        (0, 25),
+        (120, 140),
+        (240, 240),
+        (360, 376),
+    ]
+
+    def _expected_rgb(idx: int) -> np.ndarray:
+        arr = np.zeros((4, 4, 3), dtype=np.uint8)
+        arr[:, :, 0] = idx % 256
+        arr[:, :, 1] = idx // 256
+        arr[:, :, 2] = (idx * 7) % 256
+        return arr
+
+    class _FakeFrame:
+        def __init__(self, idx: int, pts: int) -> None:
+            self._idx = idx
+            self.pts = pts
+
+        def to_ndarray(self, format: str = "rgb24") -> np.ndarray:
+            assert format == "rgb24"
+            return _expected_rgb(self._idx)
+
+    class _FakeStream:
+        def __init__(self, fps: float, time_base: Fraction) -> None:
+            self.average_rate = fps
+            self.time_base = time_base
+
+    class _FakeContainer:
+        def __init__(self, total_frames: int, keyframes: list[int], fps: float = 25.0) -> None:
+            self.total_frames = total_frames
+            self.keyframes = sorted(keyframes)
+            self.fps = fps
+            self.time_base = Fraction(1, 1000)
+            self.stream = _FakeStream(fps=fps, time_base=self.time_base)
+            self.pos = 0
+            self.seek_calls = 0
+            self.decoded_count = 0
+
+        def seek(self, target_pts: int, stream=None, backward: bool = True, any_frame: bool = False) -> None:
+            self.seek_calls += 1
+            if target_pts <= 0:
+                self.pos = 0
+                return
+            target_f = int(round(float(target_pts * self.time_base) * self.fps))
+            kf = 0
+            for k in self.keyframes:
+                if k <= target_f:
+                    kf = k
+                else:
+                    break
+            self.pos = kf
+
+        def decode(self, video: int = 0):
+            start = self.pos
+            for idx in range(start, self.total_frames):
+                self.pos = idx + 1
+                self.decoded_count += 1
+                pts = int(round((idx / self.fps) / float(self.time_base)))
+                yield _FakeFrame(idx=idx, pts=pts)
+
+    # Case A: dense keyframes every 25 frames
+    req_a = [0, 120, 240, 360, 376]
+    cont_a = _FakeContainer(total_frames=400, keyframes=list(range(0, 400, 25)))
+    out_a = _decode_clusters_from_container(cont_a, cont_a.stream, req_a, fps_fallback=25.0)
+    assert set(out_a.keys()) == set(req_a)
+    for idx in req_a:
+        assert np.array_equal(out_a[idx], _expected_rgb(idx))
+    assert cont_a.decoded_count < 120
+    assert cont_a.seek_calls >= 3
+
+    # Case B: huge GOP (single keyframe at frame 0) disables repeated backward seeks
+    req_b = [0, 120, 240]
+    cont_b = _FakeContainer(total_frames=300, keyframes=[0])
+    out_b = _decode_clusters_from_container(cont_b, cont_b.stream, req_b, fps_fallback=25.0)
+    assert set(out_b.keys()) == set(req_b)
+    for idx in req_b:
+        assert np.array_equal(out_b[idx], _expected_rgb(idx))
+    assert cont_b.seek_calls == 1
+
+
+def test_stratified_val_and_eval_breakdown(tmp_path: Path):
+    from bicycle_wam.data import SyntheticRoboDojoDataset
+    from bicycle_wam.training.train import _build_stratified_val_subset
+
+    cfg = BiCycleWAMConfig.tiny_test_config()
+    ds = SyntheticRoboDojoDataset(cfg, num_episodes=8, episode_len=36, seed=11)
+    sub = _build_stratified_val_subset(ds, max_samples=8)
+    assert len(sub) == 8
+    seen_tasks = {sub[i]["task_name"] for i in range(len(sub))}
+    assert len(seen_tasks) >= 4
+
+    cfg.train.stage = 1
+    cfg.train.total_steps = 4
+    cfg.train.log_every_steps = 2
+    cfg.train.eval_every_steps = 4
+    cfg.train.save_every_steps = 4
+    out_dir = tmp_path / "run_avg"
+    run_training(cfg, output_dir=out_dir, synthetic=True, device_str="cpu")
+
+    records = [json.loads(line) for line in (out_dir / "metrics.jsonl").read_text().splitlines() if line.strip()]
+    train_rows = [r for r in records if r["type"] == "train"]
+    assert [r["step"] for r in train_rows] == [2, 4]
+
+    eval_rep = evaluate_checkpoint(out_dir / "latest", synthetic=True, max_samples=8, device_str="cpu")
+    for mode in ("fast", "birrt"):
+        assert "by_task" in eval_rep["modes"][mode]
+        assert "by_group" in eval_rep["modes"][mode]
+        assert len(eval_rep["modes"][mode]["by_task"]) >= 2
+        assert len(eval_rep["modes"][mode]["by_group"]) >= 1
+
+
